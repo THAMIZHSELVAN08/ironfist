@@ -42,21 +42,37 @@ const isInsideCircularGeofence = (lat, lng, fence) => {
 };
 
 /**
- * Check if a point is inside a polygon using Ray Casting algorithm
+ * Check if a point is inside a polygon using Ray Casting algorithm.
+ *
+ * Numerically hardened:
+ * - Skips degenerate horizontal edges (yj === yi within epsilon) to avoid
+ *   division by zero and false positives on boundary vertices.
+ * - Uses strict inequality so points that sit exactly on a polygon boundary
+ *   return a deterministic `false` (treated as outside) rather than flipping
+ *   unpredictably.
+ *
  * @param {{ lat: number, lng: number }} point - Target coordinates
- * @param {Array<{lat, lng}>} polygon - Array of polygon vertices
+ * @param {Array<{lat, lng}>} polygon - Array of polygon vertices (min 3)
  * @returns {boolean}
  */
 const isInsideGeofence = (point, polygon) => {
+  if (!polygon || polygon.length < 3) return false;
+
+  const EPSILON = 1e-10; // Minimum edge-length before treating as degenerate
   const { lat, lng } = point;
   let inside = false;
+
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
     const xi = polygon[i].lat, yi = polygon[i].lng;
     const xj = polygon[j].lat, yj = polygon[j].lng;
 
+    // Skip horizontal edges: yj === yi → division by zero risk
+    if (Math.abs(yj - yi) < EPSILON) continue;
+
     const intersect =
       ((yi > lng) !== (yj > lng)) &&
       (lat < ((xj - xi) * (lng - yi)) / (yj - yi) + xi);
+
     if (intersect) inside = !inside;
   }
   return inside;

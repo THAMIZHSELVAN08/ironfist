@@ -6,9 +6,11 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 const logger = require("../utils/logger");
+const { isTokenBlacklisted } = require("../controllers/auth.controller");
 
 /**
- * Middleware: verify JWT token and authenticate the request
+ * Middleware: verify JWT token and authenticate the request.
+ * Also rejects tokens that have been explicitly blacklisted via logout.
  */
 const authenticate = async (req, res, next) => {
   try {
@@ -19,6 +21,11 @@ const authenticate = async (req, res, next) => {
     }
 
     const token = authHeader.split(" ")[1];
+
+    // Reject explicitly invalidated tokens (logout blacklist)
+    if (isTokenBlacklisted(token)) {
+      return res.status(401).json({ error: "Token has been revoked. Please log in again." });
+    }
 
     // Verify token signature and expiry
     const decoded = jwt.verify(token, process.env.JWT_SECRET);

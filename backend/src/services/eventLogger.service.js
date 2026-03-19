@@ -57,17 +57,29 @@ const createEventLog = async ({
     });
 
     // Submit hash to blockchain in background (non-blocking)
+    // One automatic retry on transient failure — logs full stack for forensics
     setImmediate(async () => {
-      try {
-        const txHash = await blockchainService.logEvent(dataHash, eventType);
-        if (txHash) {
-          await EventLog.findByIdAndUpdate(eventLog._id, {
-            blockchainTxHash: txHash,
-            blockchainConfirmed: true,
-          });
+      const MAX_RETRIES = 2;
+      for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        try {
+          const txHash = await blockchainService.logEvent(dataHash, eventType);
+          if (txHash) {
+            await EventLog.findByIdAndUpdate(eventLog._id, {
+              blockchainTxHash: txHash,
+              blockchainConfirmed: true,
+            });
+            logger.info(`⛓️  Blockchain confirmed for log ${eventLog._id} (attempt ${attempt})`);
+          }
+          break; // Success — exit retry loop
+        } catch (err) {
+          logger.error(
+            `Blockchain log attempt ${attempt}/${MAX_RETRIES} failed for log ${eventLog._id}: ${err.message}`,
+            { stack: err.stack, logId: eventLog._id.toString() }
+          );
+          if (attempt === MAX_RETRIES) {
+            logger.error(`⛓️  Blockchain permanently skipped for log ${eventLog._id} after ${MAX_RETRIES} attempts.`);
+          }
         }
-      } catch (err) {
-        logger.error(`Background blockchain log failed: ${err.message}`);
       }
     });
 

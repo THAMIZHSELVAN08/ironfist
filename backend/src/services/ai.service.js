@@ -33,9 +33,10 @@ const analyzeAnomaly = async ({ lat, lng, speed, containerId, timestamp }) => {
       score: response.data.score || 0,    // Anomaly score (0-1)
     };
   } catch (err) {
-    logger.warn(`AI service unreachable: ${err.message}. Defaulting to UNKNOWN.`);
-    // Graceful degradation: if AI service is down, don't block GPS updates
-    return { status: "UNKNOWN", risk: "LOW" };
+    logger.warn(`AI service unreachable: ${err.message}. Defaulting to UNKNOWN/MEDIUM.`);
+    // Graceful degradation: if AI service is down, do NOT give false confidence.
+    // MEDIUM forces dispatcher attention without triggering a full ANOMALY alert.
+    return { status: "UNKNOWN", risk: "MEDIUM" };
   }
 };
 

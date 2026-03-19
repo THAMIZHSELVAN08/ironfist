@@ -71,6 +71,8 @@ router.post(
  *     tags: [Auth] */
 router.get("/me", authenticate, authController.getMe);
 
+router.post("/logout", authenticate, authController.logout);
+
 router.put("/update-profile", authenticate, authController.updateProfile);
 
 router.get("/users", authenticate, authorize("admin"), authController.listUsers);

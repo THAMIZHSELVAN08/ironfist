@@ -9,15 +9,24 @@ const { createEventLog } = require("../services/eventLogger.service");
 const logger = require("../utils/logger");
 
 /**
- * Generate a signed JWT for a user
+ * In-memory token blacklist for logout invalidation.
+ * In production replace with Redis (TTL-keyed by token jti / exp).
+ */
+const tokenBlacklist = new Set();
+
+/**
+ * Generate a signed JWT for a user.
+ * Short expiry (1d) limits the attack window for stolen tokens.
  * @param {object} user
  * @returns {string} JWT token
  */
 const signToken = (user) => {
   return jwt.sign({ id: user._id, role: user.role }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN || "7d",
+    expiresIn: process.env.JWT_EXPIRES_IN || "1d", // 1 day — safer than 7d
   });
 };
+
+module.exports.isTokenBlacklisted = (token) => tokenBlacklist.has(token);
 
 /**
  * POST /auth/register
@@ -120,6 +129,25 @@ exports.login = async (req, res) => {
   } catch (err) {
     logger.error(`Login error: ${err.message}`);
     res.status(500).json({ error: "Login failed." });
+  }
+};
+
+/**
+ * POST /auth/logout
+ * Blacklists the current token so it cannot be reused for its remaining TTL.
+ */
+exports.logout = async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith("Bearer ")) {
+      const token = authHeader.split(" ")[1];
+      tokenBlacklist.add(token);
+      logger.info(`Token blacklisted for user ${req.user?._id}`);
+    }
+    res.json({ message: "Logged out successfully." });
+  } catch (err) {
+    logger.error(`Logout error: ${err.message}`);
+    res.status(500).json({ error: "Logout failed." });
   }
 };
 
