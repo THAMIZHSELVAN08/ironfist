@@ -14,56 +14,46 @@ const unlockRequestSchema = new mongoose.Schema(
       ref: "User",
       required: true,
     },
-    // The dispatcher who approved/rejected
+    // ── Dual-Control (4-Eyes) Approval Fields ─────────────────────────────
+    // Primary dispatcher who gave first approval
     dispatcherId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       default: null,
     },
-    containerId: {
-      type: String,
-      required: [true, "Container ID is required"],
-    },
-    // GPS location at the time of request
-    requestLocation: {
-      lat: { type: Number, required: true },
-      lng: { type: Number, required: true },
-    },
-    // Geofence validation result
-    geofenceStatus: {
-      inside: { type: Boolean, default: false },
-      distanceFromCenter: { type: Number, default: null }, // meters
-    },
-    // Biometric verification reference
-    biometricVerified: {
-      type: Boolean,
-      default: false,
-    },
-    biometricSessionId: {
-      type: String,
+    primaryApprovalAt: { type: Date, default: null },
+
+    // Secondary dispatcher required for high-risk or high-value cargo
+    secondaryDispatcherId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
       default: null,
     },
+    secondaryApprovalAt: { type: Date, default: null },
+
+    // Whether dual-control is required for this request (set at request time)
+    requiresDualApproval: { type: Boolean, default: false },
+
+    // Approval window — both dispatchers must approve within this time
+    approvalWindowMinutes: { type: Number, default: 5 },
+
     // Request lifecycle status
     status: {
       type: String,
-      enum: ["PENDING", "APPROVED", "REJECTED", "UNLOCKED", "EXPIRED"],
+      enum: ["PENDING", "PARTIAL_APPROVED", "APPROVED", "REJECTED", "UNLOCKED", "EXPIRED"],
       default: "PENDING",
     },
     // Notes from dispatcher (approval/rejection reason)
-    dispatcherNotes: {
-      type: String,
-      default: null,
-    },
+    dispatcherNotes: { type: String, default: null },
+
     // When the final action was taken
-    resolvedAt: {
-      type: Date,
-      default: null,
-    },
+    resolvedAt: { type: Date, default: null },
+
     // Blockchain transaction hash for tamper-proof audit trail
-    blockchainTxHash: {
-      type: String,
-      default: null,
-    },
+    blockchainTxHash: { type: String, default: null },
+
+    // Set by GPS controller when vehicle stopped >15 min
+    reauthRequired: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

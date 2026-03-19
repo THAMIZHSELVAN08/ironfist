@@ -66,11 +66,15 @@ const vehicleSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    // ── Security & Re-Auth Flags ─────────────────────────────────────────
+    // Set by GPS controller if vehicle stopped >15 min; cleared on unlock
+    requiresReauth: { type: Boolean, default: false },
+    // Set by tamper detection cascade — cleared by admin after investigation
+    tamperDetected: { type: Boolean, default: false },
+    // Set by GPS controller on jamming detection
+    jammingSuspected: { type: Boolean, default: false },
     // Blockchain tx hash of last state-change event
-    lastBlockchainTxHash: {
-      type: String,
-      default: null,
-    },
+    lastBlockchainTxHash: { type: String, default: null },
   },
   { timestamps: true }
 );

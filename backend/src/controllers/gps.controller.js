@@ -10,20 +10,106 @@ const { analyzeAnomaly } = require("../services/ai.service");
 const { createEventLog } = require("../services/eventLogger.service");
 const logger = require("../utils/logger");
 
+// GPS signal strength threshold for jamming detection (dBm)
+// Typical clear-sky GPS: -120 to -125 dBm. Below -130 = likely jammed.
+const GPS_JAMMING_THRESHOLD_DBM = -130;
+
+// If a driver has been stopped for this many minutes, require re-auth
+const STOP_REAUTH_MINUTES = 15;
+
 /**
  * POST /gps/update
- * Driver submits a real-time GPS coordinate
+ * Driver submits a real-time GPS coordinate.
+ * Hardened with: jamming detection, tamper detection,
+ *               UNKNOWN AI risk handling, stop re-auth check.
  */
 exports.updateLocation = async (req, res) => {
   try {
-    const { containerId, lat, lng, speed = 0, heading = 0 } = req.body;
+    const {
+      containerId,
+      lat,
+      lng,
+      speed = 0,
+      heading = 0,
+      signalStrength = null,   // dBm from device (optional; null if device doesn't report)
+      tamperDetected = false,  // Boolean from device hardware sensor
+      source = "MOBILE_APP",  // GPS | LTE_TRIANGULATION | IMU_DEAD_RECKONING | MOBILE_APP
+    } = req.body;
+
     const driver = req.user;
 
-    // 1. Geofence check
+    // ── IMPROVEMENT 1: GPS Jamming Detection ──────────────────────────────
+    // If device reports signal strength AND it's below threshold → suspect jamming.
+    // We cannot 100% confirm in software (no weather API integration here),
+    // but we flag, alert, and let dispatch decide.
+    const jammingSuspected =
+      signalStrength !== null && signalStrength < GPS_JAMMING_THRESHOLD_DBM;
+
+    if (jammingSuspected) {
+      logger.warn(
+        `⚠️  GPS jamming suspected for container ${containerId}! ` +
+        `Signal: ${signalStrength} dBm (threshold: ${GPS_JAMMING_THRESHOLD_DBM})`
+      );
+      await createEventLog({
+        eventType: "GPS_JAMMING_SUSPECTED",
+        user: driver,
+        containerId,
+        details: { lat, lng, signalStrength, source },
+        outcome: "WARNING",
+        ipAddress: req.ip,
+      });
+    }
+
+    // ── IMPROVEMENT 2: Hardware Tamper Detection Cascade ─────────────────
+    // IoT device reports tamper state from mesh/shock sensor.
+    if (tamperDetected) {
+      logger.error(`🚨 TAMPER DETECTED on container ${containerId}! Immediate response triggered.`);
+      await createEventLog({
+        eventType: "TAMPER_DETECTED",
+        user: driver,
+        containerId,
+        details: { lat, lng, speed, signalStrength, source },
+        outcome: "WARNING",   // Will escalate to CRITICAL in alert matrix
+        ipAddress: req.ip,
+      });
+      // Immobilize engine as software response to tamper
+      // (hardware relay triggered separately by IoT device's own logic)
+      const Vehicle = require("../models/Vehicle");
+      await Vehicle.findOneAndUpdate(
+        { containerId },
+        { engineStatus: "STOPPED", lockStatus: "LOCKED" },
+        { upsert: false }
+      );
+    }
+
+    // ── IMPROVEMENT 3: Stop Re-Authentication Check ────────────────────
+    // If driver has been stationary >15 min, flag for re-auth on next unlock.
+    if (speed === 0) {
+      const GpsLoc = require("../models/GpsLocation");
+      const fifteenMinAgo = new Date(Date.now() - STOP_REAUTH_MINUTES * 60 * 1000);
+      const lastMovingPing = await GpsLoc.findOne({
+        containerId,
+        speed: { $gt: 0 },
+        createdAt: { $gte: fifteenMinAgo },
+      });
+
+      if (!lastMovingPing) {
+        // No movement in 15 min → flag vehicle for re-auth on next unlock
+        const Vehicle = require("../models/Vehicle");
+        await Vehicle.findOneAndUpdate(
+          { containerId },
+          { requiresReauth: true },
+          { upsert: false }
+        );
+        logger.info(`Container ${containerId} stopped >15min — re-auth required on next unlock.`);
+      }
+    }
+
+    // ── Geofence check ─────────────────────────────────────────────────
     const fence = getDefaultGeofence();
     const geofenceResult = isInsideCircularGeofence(lat, lng, fence);
 
-    // 2. Store GPS point in MongoDB
+    // ── Persist GPS point ──────────────────────────────────────────────
     const gpsPoint = await GpsLocation.create({
       driverId: driver._id,
       containerId,
@@ -33,16 +119,20 @@ exports.updateLocation = async (req, res) => {
       heading,
       insideGeofence: geofenceResult.inside,
       anomalyStatus: "PENDING",
+      signalStrength,
+      jammingSuspected,
+      tamperDetected,
+      source,
     });
 
-    // 3. Update vehicle's last known location
+    // Update vehicle last known location
     await Vehicle.findOneAndUpdate(
       { containerId },
       { lastLocation: { lat, lng, updatedAt: new Date() } },
       { upsert: false }
     );
 
-    // 4. If outside geofence, log breach alert
+    // Geofence breach log
     if (!geofenceResult.inside) {
       await createEventLog({
         eventType: "GEOFENCE_BREACH",
@@ -55,18 +145,21 @@ exports.updateLocation = async (req, res) => {
       logger.warn(`Geofence breach by container ${containerId} at (${lat}, ${lng})`);
     }
 
-    // 5. Async AI anomaly check — don't block GPS response
+    // ── IMPROVEMENT 4: AI Fallback — UNKNOWN/MEDIUM treated as warning ─
     setImmediate(async () => {
       try {
-        const anomaly = await analyzeAnomaly({
-          lat, lng, speed,
-          containerId,
-          timestamp: new Date().toISOString(),
-        });
+        const anomaly = await analyzeAnomaly({ lat, lng, speed, containerId, timestamp: new Date().toISOString() });
+
+        let finalStatus = anomaly.status;
+        // UNKNOWN from AI failure → store as UNKNOWN, log warning (not silent NORMAL)
+        if (anomaly.status === "UNKNOWN") {
+          finalStatus = "UNKNOWN";
+          logger.warn(`AI unavailable for container ${containerId} — risk: ${anomaly.risk}`);
+        }
 
         await GpsLocation.findByIdAndUpdate(gpsPoint._id, {
-          anomalyStatus: anomaly.status,
-          anomalyDetails: anomaly.reason,
+          anomalyStatus: finalStatus,
+          anomalyDetails: anomaly.reason || (anomaly.status === "UNKNOWN" ? "AI service unavailable" : null),
         });
 
         if (anomaly.status === "ANOMALY") {
@@ -79,6 +172,16 @@ exports.updateLocation = async (req, res) => {
           });
           logger.warn(`Anomaly detected for container ${containerId}: ${anomaly.reason}`);
         }
+
+        if (anomaly.status === "UNKNOWN" && anomaly.risk === "MEDIUM") {
+          await createEventLog({
+            eventType: "AI_UNAVAILABLE",
+            user: driver,
+            containerId,
+            details: { lat, lng, speed, risk: anomaly.risk },
+            outcome: "WARNING",
+          });
+        }
       } catch (err) {
         logger.error(`Async anomaly check failed: ${err.message}`);
       }
@@ -88,7 +191,7 @@ exports.updateLocation = async (req, res) => {
       eventType: "GPS_UPDATE",
       user: driver,
       containerId,
-      details: { lat, lng, speed, insideGeofence: geofenceResult.inside },
+      details: { lat, lng, speed, source, insideGeofence: geofenceResult.inside, jammingSuspected, tamperDetected },
       outcome: "SUCCESS",
       ipAddress: req.ip,
     });
@@ -98,7 +201,11 @@ exports.updateLocation = async (req, res) => {
       locationId: gpsPoint._id,
       insideGeofence: geofenceResult.inside,
       distanceFromCenter: geofenceResult.distance,
-      ...((!geofenceResult.inside) && { alert: "Vehicle is outside designated geofence!" }),
+      jammingSuspected,
+      tamperDetected,
+      ...(!geofenceResult.inside && { alert: "Vehicle is outside designated geofence!" }),
+      ...(jammingSuspected && { criticalAlert: "GPS jamming suspected — dispatcher notified!" }),
+      ...(tamperDetected && { criticalAlert: "Tamper detected — engine immobilized!" }),
     });
   } catch (err) {
     logger.error(`GPS update error: ${err.message}`);

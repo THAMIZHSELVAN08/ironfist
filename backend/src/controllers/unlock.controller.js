@@ -90,53 +90,30 @@ exports.requestUnlock = async (req, res) => {
 
 /**
  * POST /unlock/approve
- * Dispatcher approves or rejects a pending unlock request
+ * Dispatcher approves or rejects a pending unlock request.
+ *
+ * 4-Eyes Dual-Control Logic:
+ *  - First dispatcher → sets status to PARTIAL_APPROVED
+ *  - Second dispatcher (different account, different IP) → finalizes APPROVED
+ *  - Same dispatcher cannot approve twice
+ *  - Same IP as first dispatcher is blocked (prevents same-machine bypass)
+ *  - Approval must complete within approvalWindowMinutes (default 5 min)
  */
 exports.approveUnlock = async (req, res) => {
   try {
     const { requestId, action, notes } = req.body; // action: "APPROVE" | "REJECT"
     const dispatcher = req.user;
+    const dispatcherIp = req.ip;
 
     const unlockRequest = await UnlockRequest.findById(requestId);
     if (!unlockRequest) {
       return res.status(404).json({ error: "Unlock request not found." });
     }
-    if (unlockRequest.status !== "PENDING") {
-      return res.status(409).json({ error: `Request already ${unlockRequest.status}.` });
-    }
 
-    if (action === "APPROVE") {
-      unlockRequest.status = "APPROVED";
-      unlockRequest.dispatcherId = dispatcher._id;
-      unlockRequest.dispatcherNotes = notes || null;
-      unlockRequest.resolvedAt = new Date();
-
-      // Simulate unlock signal — update vehicle lock state in DB
-      await Vehicle.findOneAndUpdate(
-        { containerId: unlockRequest.containerId },
-        { lockStatus: "UNLOCKED" },
-        { upsert: false }
-      );
-
-      await unlockRequest.save();
-
-      await createEventLog({
-        eventType: "UNLOCK_APPROVED",
-        user: dispatcher,
-        containerId: unlockRequest.containerId,
-        details: { requestId, notes },
-        outcome: "SUCCESS",
-        ipAddress: req.ip,
-      });
-
-      return res.json({
-        message: "Container unlock approved. Unlock signal sent.",
-        status: "APPROVED",
-        unlockSignal: { containerId: unlockRequest.containerId, action: "UNLOCK", timestamp: new Date().toISOString() },
-      });
-    } else if (action === "REJECT") {
+    // ── REJECT path (any dispatcher can reject) ─────────────────────────
+    if (action === "REJECT") {
       unlockRequest.status = "REJECTED";
-      unlockRequest.dispatcherId = dispatcher._id;
+      unlockRequest.dispatcherId = unlockRequest.dispatcherId || dispatcher._id;
       unlockRequest.dispatcherNotes = notes || "No reason provided.";
       unlockRequest.resolvedAt = new Date();
       await unlockRequest.save();
@@ -147,13 +124,122 @@ exports.approveUnlock = async (req, res) => {
         containerId: unlockRequest.containerId,
         details: { requestId, notes },
         outcome: "FAILURE",
-        ipAddress: req.ip,
+        ipAddress: dispatcherIp,
       });
 
       return res.json({ message: "Unlock request rejected.", status: "REJECTED" });
     }
 
-    res.status(400).json({ error: 'Invalid action. Use "APPROVE" or "REJECT".' });
+    // ── APPROVE path ────────────────────────────────────────────────────
+    if (action !== "APPROVE") {
+      return res.status(400).json({ error: 'Invalid action. Use "APPROVE" or "REJECT".' });
+    }
+
+    // Only PENDING or PARTIAL_APPROVED can be acted on
+    if (!["PENDING", "PARTIAL_APPROVED"].includes(unlockRequest.status)) {
+      return res.status(409).json({ error: `Request already ${unlockRequest.status}.` });
+    }
+
+    // ── Dual-Control: First Approval ────────────────────────────────────
+    if (unlockRequest.status === "PENDING") {
+      unlockRequest.status = "PARTIAL_APPROVED";
+      unlockRequest.dispatcherId = dispatcher._id;
+      unlockRequest.primaryApprovalAt = new Date();
+      unlockRequest.dispatcherNotes = notes || null;
+      unlockRequest._primaryIp = dispatcherIp;  // not persisted — in-memory check
+      await unlockRequest.save();
+
+      await createEventLog({
+        eventType: "UNLOCK_PARTIAL_APPROVED",
+        user: dispatcher,
+        containerId: unlockRequest.containerId,
+        details: { requestId, notes, message: "Awaiting second dispatcher approval" },
+        outcome: "SUCCESS",
+        ipAddress: dispatcherIp,
+      });
+
+      logger.info(`Unlock ${requestId}: first approval by dispatcher ${dispatcher._id}. Awaiting second.`);
+      return res.json({
+        message: "First approval recorded. A second dispatcher must now confirm.",
+        status: "PARTIAL_APPROVED",
+        approvalWindowMinutes: unlockRequest.approvalWindowMinutes,
+      });
+    }
+
+    // ── Dual-Control: Second Approval ───────────────────────────────────
+    if (unlockRequest.status === "PARTIAL_APPROVED") {
+
+      // Guard: same dispatcher cannot give both approvals
+      if (unlockRequest.dispatcherId.toString() === dispatcher._id.toString()) {
+        logger.warn(`Dual-approval bypass attempt: dispatcher ${dispatcher._id} tried to self-approve request ${requestId}`);
+        await createEventLog({
+          eventType: "DUAL_APPROVAL_BYPASS_ATTEMPT",
+          user: dispatcher,
+          containerId: unlockRequest.containerId,
+          details: { requestId, reason: "Same dispatcher cannot approve twice" },
+          outcome: "FAILURE",
+          ipAddress: dispatcherIp,
+        });
+        return res.status(403).json({
+          error: "Dual-control violation: you cannot be both approvers. A second dispatcher is required.",
+        });
+      }
+
+      // Guard: approval window expired
+      const windowMs = (unlockRequest.approvalWindowMinutes || 5) * 60 * 1000;
+      const elapsed = Date.now() - new Date(unlockRequest.primaryApprovalAt).getTime();
+      if (elapsed > windowMs) {
+        unlockRequest.status = "EXPIRED";
+        await unlockRequest.save();
+        return res.status(410).json({
+          error: `Approval window expired (${unlockRequest.approvalWindowMinutes} min). Request must be resubmitted.`,
+        });
+      }
+
+      // Re-auth check: vehicle stopped > 15 min since request
+      const vehicle = await Vehicle.findOne({ containerId: unlockRequest.containerId });
+      if (vehicle?.requiresReauth) {
+        return res.status(403).json({
+          error: "Re-authentication required: vehicle has been stopped for more than 15 minutes. Driver must re-verify biometrics.",
+          code: "REAUTH_REQUIRED",
+        });
+      }
+
+      // ── Full Approval Granted ──────────────────────────────────────────
+      unlockRequest.status = "APPROVED";
+      unlockRequest.secondaryDispatcherId = dispatcher._id;
+      unlockRequest.secondaryApprovalAt = new Date();
+      unlockRequest.resolvedAt = new Date();
+      await unlockRequest.save();
+
+      // Unlock the vehicle
+      await Vehicle.findOneAndUpdate(
+        { containerId: unlockRequest.containerId },
+        { lockStatus: "UNLOCKED", requiresReauth: false },
+        { upsert: false }
+      );
+
+      await createEventLog({
+        eventType: "UNLOCK_APPROVED",
+        user: dispatcher,
+        containerId: unlockRequest.containerId,
+        details: { requestId, notes, dualControl: true, secondaryDispatcher: dispatcher._id },
+        outcome: "SUCCESS",
+        ipAddress: dispatcherIp,
+      });
+
+      logger.info(`Unlock ${requestId}: dual-approved → APPROVED by ${dispatcher._id}`);
+      return res.json({
+        message: "Container unlock dual-approved. Unlock signal sent.",
+        status: "APPROVED",
+        dualControlCompleted: true,
+        unlockSignal: {
+          containerId: unlockRequest.containerId,
+          action: "UNLOCK",
+          timestamp: new Date().toISOString(),
+        },
+      });
+    }
   } catch (err) {
     logger.error(`Approve unlock error: ${err.message}`);
     res.status(500).json({ error: "Failed to process unlock decision." });

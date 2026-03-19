@@ -49,17 +49,31 @@ const gpsLocationSchema = new mongoose.Schema(
     // AI anomaly detection result for this data point
     anomalyStatus: {
       type: String,
-      enum: ["NORMAL", "ANOMALY", "PENDING", "ERROR"],
+      enum: ["NORMAL", "ANOMALY", "UNKNOWN", "PENDING", "ERROR"],
       default: "PENDING",
     },
     anomalyDetails: {
       type: String,
       default: null,
     },
+    // GPS signal quality — used for jamming detection
+    signalStrength: {
+      type: Number,   // dBm value sent by device; null = not reported
+      default: null,
+    },
+    jammingSuspected: {
+      type: Boolean,
+      default: false,
+    },
+    // Tamper flag forwarded from IoT device
+    tamperDetected: {
+      type: Boolean,
+      default: false,
+    },
     // Source of the GPS data
     source: {
       type: String,
-      enum: ["MOBILE_APP", "DEVICE", "MANUAL"],
+      enum: ["GPS", "LTE_TRIANGULATION", "BLE_BEACON", "IMU_DEAD_RECKONING", "MOBILE_APP", "DEVICE", "MANUAL"],
       default: "MOBILE_APP",
     },
   },
