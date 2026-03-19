@@ -9,6 +9,7 @@ import MapPanel from '../components/MapPanel';
 import RequestsPanel from '../components/RequestsPanel';
 import AlertsPanel from '../components/AlertsPanel';
 import VehiclePanel from '../components/VehiclePanel';
+import AddDriverModal from '../components/AddDriverModal';
 
 /* ─────────────────────────────────────────────────────────────
    DESIGN SYSTEM  —  Editorial Light / Apple–Google Clarity
@@ -259,6 +260,7 @@ const GLOBAL_STYLES = `
 export default function Dashboard() {
   const { user, logout } = useAuth();
   const [activeTab, setActiveTab] = useState('overview');
+  const [isAddDriverOpen, setIsAddDriverOpen] = useState(false);
   const [stats, setStats] = useState({ requests: 0, alertsLast24h: 0, activeVehicles: 0 });
 
   const fetchStats = async () => {
@@ -394,6 +396,30 @@ export default function Dashboard() {
                 badgeVariant="danger"
                 onClick={() => setActiveTab('alerts')}
               />
+              
+              {user?.role === 'admin' && (
+                <>
+                  <div style={{ marginTop: 24, padding: '0 8px', marginBottom: 6 }}>
+                    <span className="label">Administration</span>
+                  </div>
+                  <button
+                    onClick={() => setIsAddDriverOpen(true)}
+                    className="nav-item"
+                    style={{ color: 'var(--ink-2)', border: '1px dashed var(--border)' }}
+                    onMouseEnter={e => {
+                      e.currentTarget.style.borderColor = 'var(--ink-3)';
+                      e.currentTarget.style.background = 'var(--hover-fill)';
+                    }}
+                    onMouseLeave={e => {
+                      e.currentTarget.style.borderColor = 'var(--border)';
+                      e.currentTarget.style.background = 'transparent';
+                    }}
+                  >
+                    <span style={{ fontSize: 16, display: 'flex' }}>+</span>
+                    <span>Register Personnel</span>
+                  </button>
+                </>
+              )}
             </nav>
           </div>
 
@@ -612,6 +638,14 @@ export default function Dashboard() {
           </div>
         </main>
       </div>
+
+      <AddDriverModal 
+        isOpen={isAddDriverOpen} 
+        onClose={() => setIsAddDriverOpen(false)} 
+        onDriverAdded={() => {
+          // You could optionally refresh some admin user list here if you had one
+        }}
+      />
     </>
   );
 }

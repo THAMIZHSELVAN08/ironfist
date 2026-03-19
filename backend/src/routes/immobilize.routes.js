@@ -32,6 +32,7 @@ router.post(
   immobilizeController.setEngineState
 );
 
+router.get("/status/all", authenticate, immobilizeController.getAllEngineStatus);
 router.get("/status/:containerId", authenticate, immobilizeController.getEngineStatus);
 
 module.exports = router;

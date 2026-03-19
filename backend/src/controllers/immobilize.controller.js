@@ -107,3 +107,21 @@ exports.getEngineStatus = async (req, res) => {
     res.status(500).json({ error: "Failed to fetch engine status." });
   }
 };
+
+/**
+ * GET /immobilize/status/all
+ * Get current engine/lock status for all vehicles
+ */
+exports.getAllEngineStatus = async (req, res) => {
+  try {
+    const vehicles = await Vehicle.find({})
+      .populate("lastImmobilizedBy", "name email")
+      .select("containerId engineStatus lockStatus lastLocation requiresReauth tamperDetected jammingSuspected")
+      .lean();
+
+    res.json({ vehicles });
+  } catch (err) {
+    logger.error(`Get all engine status error: ${err.message}`);
+    res.status(500).json({ error: "Failed to fetch vehicle statuses." });
+  }
+};
